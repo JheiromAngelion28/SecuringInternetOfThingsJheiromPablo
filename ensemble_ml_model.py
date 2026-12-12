@@ -1,14 +1,16 @@
 """
 ensemble_ml_model.py
 Ensemble Model A: Combines 4 Machine Learning models into a unified ensemble
-for Strava / IoT Human Activity Recognition (HAR) telemetry, plus clustering,
-anomaly/error detection, effort zone classification, and time-ordered fatigue drift.
+for Strava / IoT Human Activity Recognition (HAR) telemetry, with built-in
+dataset loading (public or combined private/named folder) and telemetry analytics.
 """
 
 from __future__ import annotations
 
+import glob
+import os
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -35,6 +37,33 @@ FEATURE_COLUMNS: List[str] = [
     "elev_per_km",
     "elapsed_to_moving_ratio",
 ]
+
+DEFAULT_PUBLIC_DIRS: List[str] = ["Public dataset", "public_folder"]
+DEFAULT_PRIVATE_DIRS: List[str] = ["Private dataset", "private_folder"]
+
+
+def resolve_dataset_folder(choice: str, custom_dir: Optional[str] = None) -> str:
+    """Resolve folder path for 'public' or 'private' (supporting spaced or underscore folder names)."""
+    if custom_dir and os.path.isdir(custom_dir):
+        return custom_dir
+    norm = choice.strip().lower()
+    candidates = DEFAULT_PUBLIC_DIRS if norm in {"public", "pub"} else DEFAULT_PRIVATE_DIRS
+    for c in candidates:
+        if os.path.isdir(c):
+            return c
+    raise FileNotFoundError(f"Could not find folder for '{choice}'. Tried: {candidates}")
+
+
+def list_excel_files(folder_path: str) -> List[str]:
+    if not os.path.isdir(folder_path):
+        raise FileNotFoundError(f"Folder not found: {folder_path}")
+    files = sorted(
+        f for f in glob.glob(os.path.join(folder_path, "*"))
+        if f.lower().endswith((".xlsx", ".xls")) and not os.path.basename(f).startswith("~$")
+    )
+    if not files:
+        raise FileNotFoundError(f"No Excel files found in '{folder_path}'")
+    return files
 
 
 def parse_pace_to_min_per_km(val) -> float:
@@ -66,7 +95,7 @@ def parse_pace_to_min_per_km(val) -> float:
 def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset") -> pd.DataFrame:
     """
     Normalize either the Public Strava schema (meters, seconds, m/s) or the
-    Named/Export Strava schema (km, min, km/h) into a unified analytical schema.
+    Named/Private Strava schema (km, min, km/h) into a unified analytical schema.
     """
     out = df.copy()
     out["dataset_source"] = dataset_label
@@ -168,6 +197,64 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
     return out
 
 
+def load_strava_dataset(
+    dataset_choice: str = "public",
+    custom_folder: Optional[str] = None,
+    deduplicate: bool = True,
+) -> Tuple[pd.DataFrame, Dict]:
+    """
+    Dataset loader handled by the ensemble models:
+      - dataset_choice='public': loads all Excel files from Public dataset/ (or public_folder/)
+      - dataset_choice='private': loads and combines all named Excel files from Private dataset/ (or private_folder/)
+    Returns (standardized_df, summary_meta).
+    """
+    folder = resolve_dataset_folder(dataset_choice, custom_folder)
+    files = list_excel_files(folder)
+    norm_choice = dataset_choice.strip().lower()
+    is_private = norm_choice in {"private", "priv", "named"}
+
+    frames: List[pd.DataFrame] = []
+    for fp in files:
+        xls = pd.ExcelFile(fp)
+        sheet = "Activities" if "Activities" in xls.sheet_names else xls.sheet_names[0]
+        raw_df = pd.read_excel(fp, sheet_name=sheet)
+        std_df = standardize_strava_dataframe(raw_df, dataset_label="Private_Combined" if is_private else "Public")
+        base = os.path.basename(fp)
+        std_df["source_file"] = base
+        if is_private:
+            lower_b = base.lower()
+            for candidate in ["damikah", "kirsten", "ian", "gabriel", "jheirom"]:
+                if candidate in lower_b:
+                    std_df["participant"] = candidate.capitalize()
+                    break
+            else:
+                std_df["participant"] = os.path.splitext(base)[0]
+        frames.append(std_df)
+
+    combined = pd.concat(frames, ignore_index=True)
+    dup_cols = [
+        c for c in ["raw_activity_type", "Date", "distance_km", "moving_time_min", "elevation_gain_m", "speed_kmh"]
+        if c in combined.columns
+    ]
+    combined["is_exact_duplicate_entry"] = combined.duplicated(subset=dup_cols, keep="first")
+    dup_count = int(combined["is_exact_duplicate_entry"].sum())
+
+    if deduplicate and dup_count > 0:
+        final_df = combined[~combined["is_exact_duplicate_entry"]].copy().reset_index(drop=True)
+    else:
+        final_df = combined.copy().reset_index(drop=True)
+
+    meta = {
+        "dataset_choice": "private" if is_private else "public",
+        "folder": folder,
+        "files": [os.path.basename(f) for f in files],
+        "raw_rows": len(combined),
+        "duplicates_flagged": dup_count,
+        "final_rows": len(final_df),
+    }
+    return final_df, meta
+
+
 def classify_true_motion_activity(row: pd.Series) -> str:
     """Infer physical motion class to catch car/motorized logs, zero-movement logs, walks, runs, and rides."""
     spd = float(row["speed_kmh"]) if pd.notna(row["speed_kmh"]) else 0.0
@@ -226,6 +313,10 @@ class MLActivityEnsemble:
             ),
         }
 
+    def load_dataset(self, dataset_choice: str = "public", custom_folder: Optional[str] = None, deduplicate: bool = True) -> Tuple[pd.DataFrame, Dict]:
+        """Allows Ensemble Model A to directly load 'public' or 'private' datasets."""
+        return load_strava_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
+
     def _get_features(self, df: pd.DataFrame) -> np.ndarray:
         cols = [c for c in FEATURE_COLUMNS if c in df.columns]
         X = df[cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
@@ -238,6 +329,17 @@ class MLActivityEnsemble:
         for pipe in self.models.values():
             pipe.fit(X, y_enc)
         return self
+
+    def fit_from_dataset(
+        self,
+        dataset_choice: str = "public",
+        target_col: str = "raw_activity_type",
+        custom_folder: Optional[str] = None,
+        deduplicate: bool = True,
+    ) -> Tuple["MLActivityEnsemble", pd.DataFrame, Dict]:
+        df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
+        self.fit(df, df[target_col])
+        return self, df, meta
 
     def predict_proba_per_model(self, df: pd.DataFrame) -> Dict[str, np.ndarray]:
         X = self._get_features(df)
@@ -263,6 +365,17 @@ class MLActivityEnsemble:
 
     def predict(self, df: pd.DataFrame) -> np.ndarray:
         return self.label_encoder.inverse_transform(np.argmax(self.predict_proba(df), axis=1))
+
+    def predict_from_dataset(
+        self,
+        dataset_choice: str = "private",
+        custom_folder: Optional[str] = None,
+        deduplicate: bool = True,
+    ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame, Dict]:
+        df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
+        proba = self.predict_proba(df)
+        preds = self.label_encoder.inverse_transform(np.argmax(proba, axis=1))
+        return preds, proba, df, meta
 
 
 def run_behavioral_and_telemetry_analysis(df: pd.DataFrame, n_clusters: int = 4) -> pd.DataFrame:

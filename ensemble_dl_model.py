@@ -1,17 +1,14 @@
 """
 ensemble_dl_model.py
 Ensemble Model B: Combines 4 Deep Learning architectures (PyTorch) into a
-unified ensemble for Strava / IoT Human Activity Recognition (HAR) telemetry:
-  1. ResidualTabularNet (ResNet-style MLP with skip connections & LayerNorm)
-  2. Conv1DActivityNet (1D Convolutional feature extractor + pooling)
-  3. RecurrentActivityNet (Bidirectional GRU encoder)
-  4. AttentionActivityNet (Multi-Head Self-Attention encoder)
+unified ensemble for Strava / IoT Human Activity Recognition (HAR) telemetry,
+with built-in dataset loading for 'public' or 'private' datasets.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,7 +18,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
-from ensemble_ml_model import FEATURE_COLUMNS
+from ensemble_ml_model import FEATURE_COLUMNS, load_strava_dataset
 
 
 class ResidualBlock(nn.Module):
@@ -129,6 +126,10 @@ class DLActivityEnsemble:
             "attention_net": 0.25,
         }
 
+    def load_dataset(self, dataset_choice: str = "public", custom_folder: Optional[str] = None, deduplicate: bool = True) -> Tuple[pd.DataFrame, Dict]:
+        """Allows Ensemble Model B to directly load 'public' or 'private' datasets."""
+        return load_strava_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
+
     def _transform_X(self, df: pd.DataFrame, fit: bool = False) -> np.ndarray:
         cols = [c for c in FEATURE_COLUMNS if c in df.columns]
         X_raw = df[cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
@@ -170,6 +171,17 @@ class DLActivityEnsemble:
                     optimizer.step()
         return self
 
+    def fit_from_dataset(
+        self,
+        dataset_choice: str = "public",
+        target_col: str = "raw_activity_type",
+        custom_folder: Optional[str] = None,
+        deduplicate: bool = True,
+    ) -> Tuple["DLActivityEnsemble", pd.DataFrame, Dict]:
+        df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
+        self.fit(df, df[target_col])
+        return self, df, meta
+
     def predict_proba_per_model(self, df: pd.DataFrame) -> Dict[str, np.ndarray]:
         bx = torch.tensor(self._transform_X(df, fit=False), dtype=torch.float32, device=self.device)
         out: Dict[str, np.ndarray] = {}
@@ -189,3 +201,14 @@ class DLActivityEnsemble:
 
     def predict(self, df: pd.DataFrame) -> np.ndarray:
         return self.label_encoder.inverse_transform(np.argmax(self.predict_proba(df), axis=1))
+
+    def predict_from_dataset(
+        self,
+        dataset_choice: str = "private",
+        custom_folder: Optional[str] = None,
+        deduplicate: bool = True,
+    ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame, Dict]:
+        df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
+        proba = self.predict_proba(df)
+        preds = self.label_encoder.inverse_transform(np.argmax(proba, axis=1))
+        return preds, proba, df, meta

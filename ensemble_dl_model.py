@@ -2,7 +2,8 @@
 ensemble_dl_model.py
 Ensemble Model B: Combines 4 Deep Learning architectures (PyTorch) into a
 unified ensemble for Strava / IoT Human Activity Recognition (HAR) telemetry,
-with built-in dataset loading for 'public' or 'private' datasets.
+with proper preprocessing (median imputation + RobustScaler + finite clamping)
+and built-in dataset loading for 'public' or 'private' datasets.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.preprocessing import LabelEncoder, RobustScaler
 from torch.utils.data import DataLoader, TensorDataset
 
 from ensemble_ml_model import FEATURE_COLUMNS, load_strava_dataset
@@ -115,7 +116,7 @@ class DLActivityEnsemble:
         np.random.seed(self.random_state)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.imputer = SimpleImputer(strategy="median")
-        self.scaler = StandardScaler()
+        self.scaler = RobustScaler()
         self.label_encoder = LabelEncoder()
         self.classes_: np.ndarray = np.array([])
         self.models: Dict[str, nn.Module] = {}
@@ -126,8 +127,7 @@ class DLActivityEnsemble:
             "attention_net": 0.25,
         }
 
-    def load_dataset(self, dataset_choice: str = "public", custom_folder: Optional[str] = None, deduplicate: bool = True) -> Tuple[pd.DataFrame, Dict]:
-        """Allows Ensemble Model B to directly load 'public' or 'private' datasets."""
+    def load_dataset(self, dataset_choice: str = "public", custom_folder: Optional[str] = None, deduplicate: bool = False) -> Tuple[pd.DataFrame, Dict]:
         return load_strava_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
 
     def _transform_X(self, df: pd.DataFrame, fit: bool = False) -> np.ndarray:
@@ -136,7 +136,8 @@ class DLActivityEnsemble:
         X_raw = np.where(np.isfinite(X_raw), X_raw, np.nan)
         X_imp = self.imputer.fit_transform(X_raw) if fit else self.imputer.transform(X_raw)
         X_sc = self.scaler.fit_transform(X_imp) if fit else self.scaler.transform(X_imp)
-        return np.nan_to_num(X_sc, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        X_clean = np.clip(np.nan_to_num(X_sc, nan=0.0, posinf=10.0, neginf=-10.0), -10.0, 10.0)
+        return X_clean.astype(np.float32)
 
     def _init_architectures(self, n_features: int, num_classes: int) -> Dict[str, nn.Module]:
         torch.manual_seed(self.random_state)
@@ -176,7 +177,7 @@ class DLActivityEnsemble:
         dataset_choice: str = "public",
         target_col: str = "raw_activity_type",
         custom_folder: Optional[str] = None,
-        deduplicate: bool = True,
+        deduplicate: bool = False,
     ) -> Tuple["DLActivityEnsemble", pd.DataFrame, Dict]:
         df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
         self.fit(df, df[target_col])
@@ -206,7 +207,7 @@ class DLActivityEnsemble:
         self,
         dataset_choice: str = "private",
         custom_folder: Optional[str] = None,
-        deduplicate: bool = True,
+        deduplicate: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame, Dict]:
         df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
         proba = self.predict_proba(df)

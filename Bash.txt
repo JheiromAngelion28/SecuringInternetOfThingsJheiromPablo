@@ -1,0 +1,11 @@
+# 1. Standard run (raw data, 75/25 split)
+python evaluate_ensembles.py --dataset both --test-size 0.25
+
+# 2. Deduplicated + anomaly-cleaned run
+python evaluate_ensembles.py --dataset both --test-size 0.25 --deduplicate 
+
+# 3. Side-by-side Raw vs. Cleaned comparison + CSV export (recommended for your presentation)
+python evaluate_ensembles.py --dataset both --test-size 0.25 --compare-cleanup --export-cleaned
+
+# 4. Classify true physical motion modes (including car/motorized detection)
+python evaluate_ensembles.py --dataset private --test-size 0.30 --target true_motion_class

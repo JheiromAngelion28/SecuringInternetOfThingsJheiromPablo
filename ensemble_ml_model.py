@@ -27,6 +27,7 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, RobustScaler, StandardScaler
 
+# Standardized 9-feature kinematic schema consumed by both ML and DL ensembles
 FEATURE_COLUMNS: List[str] = [
     "distance_km",
     "moving_time_min",
@@ -39,6 +40,7 @@ FEATURE_COLUMNS: List[str] = [
     "elapsed_to_moving_ratio",
 ]
 
+# Candidate folder names checked automatically when loading 'public' or 'private' data
 DEFAULT_PUBLIC_DIRS: List[str] = ["Public dataset", "public_folder", "Public"]
 DEFAULT_PRIVATE_DIRS: List[str] = ["Private dataset", "private_folder", "Private"]
 
@@ -52,6 +54,7 @@ def resolve_dataset_folder(choice: str, custom_dir: Optional[str] = None) -> str
     for c in candidates:
         if os.path.isdir(c):
             return c
+    # Fall back to scanning local directories for a partial match
     target_key = "public" if norm in {"public", "pub"} else "private"
     for entry in sorted(os.listdir(".")):
         if os.path.isdir(entry) and target_key in entry.lower():
@@ -60,6 +63,7 @@ def resolve_dataset_folder(choice: str, custom_dir: Optional[str] = None) -> str
 
 
 def list_excel_files(folder_path: str) -> List[str]:
+    """Return sorted .xlsx, .xls, and .csv files in a folder while skipping Excel temp lock files."""
     if not os.path.isdir(folder_path):
         raise FileNotFoundError(f"Folder not found: {folder_path}")
     files = sorted(
@@ -81,6 +85,7 @@ def parse_pace_to_min_per_km(val) -> float:
     s = str(val).strip()
     if not s or s.lower() in {"nan", "none", "-", "n/a", "inf"}:
         return np.nan
+    # Parse 'MM:SS' pace strings into decimal minutes per kilometer
     if ":" in s:
         parts = s.split(":")
         try:
@@ -125,6 +130,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
     out = df.copy()
     out["dataset_source"] = dataset_label
 
+    # Parse activity timestamps across public and private date column conventions
     if "start_date_local" in out.columns:
         dt = pd.to_datetime(out["start_date_local"], errors="coerce")
     elif "start_date" in out.columns:
@@ -135,6 +141,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
         dt = pd.Series(pd.NaT, index=out.index)
     out["timestamp"] = dt
 
+    # Normalize raw activity labels (e.g., 'Walking' -> 'Walk', 'VirtualRide' -> 'Virtual Ride')
     if "Activity type" in out.columns:
         raw_type = out["Activity type"].astype(str)
     elif "sport_type" in out.columns:
@@ -145,7 +152,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
         raw_type = pd.Series(["Unknown"] * len(out), index=out.index)
     out["raw_activity_type"] = raw_type.apply(normalize_activity_label)
 
-    # Distance (km)
+    # Distance (km): convert meters to kilometers when using public API exports
     if "Distance (km)" in out.columns:
         dist_km = pd.to_numeric(out["Distance (km)"], errors="coerce")
     elif "distance" in out.columns:
@@ -154,7 +161,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
         dist_km = pd.Series(0.0, index=out.index)
     out["distance_km"] = np.where(np.isfinite(dist_km) & (dist_km >= 0.0), dist_km, np.nan)
 
-    # Moving time (min)
+    # Moving time (min): convert seconds to minutes when using public API exports
     if "Moving time (min)" in out.columns:
         mov_min = pd.to_numeric(out["Moving time (min)"], errors="coerce")
     elif "moving_time" in out.columns:
@@ -163,7 +170,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
         mov_min = pd.Series(0.0, index=out.index)
     out["moving_time_min"] = np.where(np.isfinite(mov_min) & (mov_min >= 0.0), mov_min, np.nan)
 
-    # Elapsed time (min) & ratio (clamped to physically valid >= 1.0 when elapsed >= moving)
+    # Elapsed time (min) & ratio (clamped to >= 1.0 to flag long stationary pauses)
     if "elapsed_time" in out.columns:
         el_min = pd.to_numeric(out["elapsed_time"], errors="coerce") / 60.0
         el_min = np.where(np.isfinite(el_min) & (el_min >= 0.0), el_min, out["moving_time_min"])
@@ -185,7 +192,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
         elev_m = pd.Series(0.0, index=out.index)
     out["elevation_gain_m"] = np.where(np.isfinite(elev_m) & (elev_m >= 0.0), elev_m, np.nan)
 
-    # Speed (km/h)
+    # Speed (km/h): convert m/s * 3.6 and backfill missing speeds from distance / time
     if "Speed (km/h)" in out.columns:
         speed_kmh = pd.to_numeric(out["Speed (km/h)"], errors="coerce")
     elif "average_speed" in out.columns:
@@ -201,7 +208,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
     )
     out["speed_kmh"] = speed_kmh.fillna(pd.Series(derived_speed, index=out.index))
 
-    # Max speed (km/h)
+    # Max speed (km/h): enforce max_speed >= average speed
     if "max_speed" in out.columns:
         max_spd = pd.to_numeric(out["max_speed"], errors="coerce") * 3.6
         max_spd = pd.Series(np.where(np.isfinite(max_spd) & (max_spd >= 0.0), max_spd, np.nan), index=out.index)
@@ -209,7 +216,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
         max_spd = out["speed_kmh"].copy()
     out["max_speed_kmh"] = np.maximum(max_spd.fillna(out["speed_kmh"]), out["speed_kmh"].fillna(0.0))
 
-    # Pace (min/km)
+    # Pace (min/km): parse string pace or derive moving_time_min / distance_km
     if "Pace (min/km)" in out.columns:
         parsed_pace = out["Pace (min/km)"].apply(parse_pace_to_min_per_km)
     else:
@@ -223,7 +230,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
     pace_combined = pd.Series(parsed_pace, index=out.index).fillna(pd.Series(derived_pace, index=out.index))
     out["pace_min_per_km"] = np.where(np.isfinite(pace_combined) & (pace_combined > 0.0), pace_combined, np.nan)
 
-    # Vertical gain rate (m/hr) & elevation per km
+    # Derived climbing metrics: vertical ascent rate (m/hr) and gradient density (m/km)
     hours = np.where(out["moving_time_min"] > 0.0, out["moving_time_min"] / 60.0, np.nan)
     out["vertical_rate_m_per_hr"] = np.where(
         np.isfinite(hours) & (hours > 0.0),
@@ -239,6 +246,7 @@ def standardize_strava_dataframe(df: pd.DataFrame, dataset_label: str = "dataset
 
 
 def _read_all_sheets_from_file(filepath: str) -> pd.DataFrame:
+    """Read CSV or every non-empty worksheet in an Excel workbook into one DataFrame."""
     if filepath.lower().endswith(".csv"):
         return pd.read_csv(filepath)
     xls = pd.ExcelFile(filepath)
@@ -280,6 +288,7 @@ def load_strava_dataset(
             continue
         std_df = standardize_strava_dataframe(raw_df, dataset_label="Private_Combined" if is_private else "Public")
         std_df["source_file"] = base
+        # Tag each private file with its participant name for provenance tracking
         if is_private:
             lower_b = base.lower()
             for candidate in ["damikah", "kirsten", "ian", "gabriel", "jheirom"]:
@@ -291,6 +300,8 @@ def load_strava_dataset(
         frames.append(std_df)
 
     combined = pd.concat(frames, ignore_index=True)
+
+    # Flag exact duplicate rows across overlapping participant exports
     dup_cols = [
         c for c in ["raw_activity_type", "Date", "distance_km", "moving_time_min", "elevation_gain_m", "speed_kmh"]
         if c in combined.columns
@@ -323,8 +334,10 @@ def classify_true_motion_activity(row: pd.Series) -> str:
     dur = float(row["moving_time_min"]) if pd.notna(row["moving_time_min"]) else 0.0
     raw_t = str(row.get("raw_activity_type", "")).lower()
 
+    # Zero duration or negligible movement indicates GPS/sensor dropout
     if dur <= 0.0 or (dist <= 0.001 and spd <= 0.05):
         return "Stationary_Error"
+    # Vehicle speeds (>= 45 km/h overall or >= 22 km/h on a logged walk) indicate motorized spoofing/accidental drive
     if ("walk" in raw_t and spd >= 22.0) or spd >= 45.0:
         return "Motorized_Car_Suspected"
     if "ride" in raw_t or "bike" in raw_t or "cycling" in raw_t:
@@ -355,6 +368,7 @@ class MLActivityEnsemble:
         self.label_encoder = LabelEncoder()
         self.classes_: np.ndarray = np.array([])
         self.models: Dict[str, Pipeline] = {}
+        # Equal soft-voting weights across the 4 machine learning classifiers
         self.model_weights: Dict[str, float] = {
             "random_forest": 0.25,
             "gradient_boosting": 0.25,
@@ -364,6 +378,7 @@ class MLActivityEnsemble:
         self._build_models()
 
     def _build_models(self) -> None:
+        """Construct preprocessing + estimator pipelines for all 4 ML models."""
         robust_prep = [("imputer", SimpleImputer(strategy="median")), ("scaler", RobustScaler())]
         std_prep = [("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]
         self.models = {
@@ -416,7 +431,7 @@ class MLActivityEnsemble:
                             hidden_layer_sizes=(64, 32),
                             activation="relu",
                             alpha=1e-3,
-                            max_iter=500,
+                            max_iter=1000,
                             early_stopping=False,
                             random_state=self.random_state,
                         ),
@@ -426,14 +441,17 @@ class MLActivityEnsemble:
         }
 
     def load_dataset(self, dataset_choice: str = "public", custom_folder: Optional[str] = None, deduplicate: bool = False) -> Tuple[pd.DataFrame, Dict]:
+        """Load and standardize the selected 'public' or 'private' Strava dataset."""
         return load_strava_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
 
     def _get_features(self, df: pd.DataFrame) -> np.ndarray:
+        """Extract numeric FEATURE_COLUMNS array and replace +/-inf with NaN."""
         cols = [c for c in FEATURE_COLUMNS if c in df.columns]
         X = df[cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
         return np.where(np.isfinite(X), X, np.nan)
 
     def fit(self, df: pd.DataFrame, y_labels: pd.Series) -> "MLActivityEnsemble":
+        """Fit all 4 ML pipelines on training features and encoded activity labels."""
         X = self._get_features(df)
         y_enc = self.label_encoder.fit_transform(y_labels.astype(str))
         self.classes_ = self.label_encoder.classes_
@@ -441,9 +459,10 @@ class MLActivityEnsemble:
             try:
                 pipe.fit(X, y_enc)
             except ValueError:
+                # Fallback for extreme small splits where a minority class has < 2 samples
                 u_vals, u_cnts = np.unique(y_enc, return_counts=True)
                 multi_mask = np.isin(y_enc, u_vals[u_cnts >= 2])
-                if np.any(multi_mask):
+                if np.any(multi_mask) and len(np.unique(y_enc[multi_mask])) >= 2:
                     pipe.fit(X[multi_mask], y_enc[multi_mask])
         return self
 
@@ -454,11 +473,13 @@ class MLActivityEnsemble:
         custom_folder: Optional[str] = None,
         deduplicate: bool = False,
     ) -> Tuple["MLActivityEnsemble", pd.DataFrame, Dict]:
+        """Load a dataset by name and fit the ML ensemble directly on its target column."""
         df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
         self.fit(df, df[target_col])
         return self, df, meta
 
     def predict_proba_per_model(self, df: pd.DataFrame) -> Dict[str, np.ndarray]:
+        """Return aligned class probability matrices for each individual ML model."""
         X = self._get_features(df)
         n_samples, n_classes = len(df), len(self.classes_)
         out: Dict[str, np.ndarray] = {}
@@ -473,6 +494,7 @@ class MLActivityEnsemble:
         return out
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
+        """Compute weighted average class probabilities across all 4 ML models."""
         per_model = self.predict_proba_per_model(df)
         total_w = sum(self.model_weights.values())
         agg = np.zeros((len(df), len(self.classes_)), dtype=np.float64)
@@ -481,6 +503,7 @@ class MLActivityEnsemble:
         return agg
 
     def predict(self, df: pd.DataFrame) -> np.ndarray:
+        """Predict activity class labels from the highest ensemble probability."""
         return self.label_encoder.inverse_transform(np.argmax(self.predict_proba(df), axis=1))
 
     def predict_from_dataset(
@@ -489,6 +512,7 @@ class MLActivityEnsemble:
         custom_folder: Optional[str] = None,
         deduplicate: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame, Dict]:
+        """Load a dataset and return predicted labels, probability matrix, dataframe, and metadata."""
         df, meta = self.load_dataset(dataset_choice=dataset_choice, custom_folder=custom_folder, deduplicate=deduplicate)
         proba = self.predict_proba(df)
         preds = self.label_encoder.inverse_transform(np.argmax(proba, axis=1))
@@ -501,6 +525,7 @@ def run_behavioral_and_telemetry_analysis(df: pd.DataFrame, n_clusters: int = 4)
     res["true_motion_class"] = res.apply(classify_true_motion_activity, axis=1)
     res["suspected_car_or_motorized"] = res["true_motion_class"] == "Motorized_Car_Suspected"
 
+    # Unsupervised KMeans segmentation & IsolationForest outlier detection on core kinematic features
     cluster_cols = ["distance_km", "moving_time_min", "speed_kmh", "elevation_gain_m"]
     c_mat = res[cluster_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
     c_scaled = RobustScaler().fit_transform(c_mat)
@@ -508,6 +533,7 @@ def run_behavioral_and_telemetry_analysis(df: pd.DataFrame, n_clusters: int = 4)
 
     res["ml_outlier_flag"] = IsolationForest(contamination=0.12, random_state=42).fit_predict(c_scaled) == -1
 
+    # Combine statistical outliers with domain-specific kinematic rule checks
     reasons: List[List[str]] = [[] for _ in range(len(res))]
     for i, row in res.iterrows():
         pos = res.index.get_loc(i)
@@ -535,6 +561,7 @@ def run_behavioral_and_telemetry_analysis(df: pd.DataFrame, n_clusters: int = 4)
     res["anomaly_reasons"] = ["; ".join(r) if r else "normal" for r in reasons]
     res["is_anomaly_or_error"] = res["anomaly_reasons"] != "normal"
 
+    # Map speed + vertical climb rate into 5 physiological/telemetry effort zones
     def map_effort_zone(row: pd.Series) -> Tuple[int, str]:
         spd = float(row["speed_kmh"]) if pd.notna(row["speed_kmh"]) else 0.0
         vrate = float(row["vertical_rate_m_per_hr"]) if pd.notna(row["vertical_rate_m_per_hr"]) else 0.0
@@ -553,6 +580,7 @@ def run_behavioral_and_telemetry_analysis(df: pd.DataFrame, n_clusters: int = 4)
     res["effort_zone"] = [z[0] for z in zones]
     res["effort_zone_label"] = [z[1] for z in zones]
 
+    # Chronological sorting to measure longitudinal efficiency & fatigue drift
     res_sorted = res.sort_values("timestamp", na_position="last").copy()
     elev_factor = 1.0 + res_sorted["elevation_gain_m"].fillna(0.0) / np.maximum(res_sorted["distance_km"].fillna(0.5), 0.5)
     res_sorted["efficiency_index"] = res_sorted["speed_kmh"].fillna(0.0) / elev_factor

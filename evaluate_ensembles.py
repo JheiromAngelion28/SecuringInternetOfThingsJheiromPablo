@@ -3,6 +3,7 @@ evaluate_ensembles.py
 Runs Ensemble Model A (ML) and Ensemble Model B (DL) with full control over:
   - Dataset selection: 'public', 'private', or 'both'
   - Train-test split ratio (test_size / train_size) & random_state
+  - Data cleanup testing options (--deduplicate, --clean-anomalies, --compare-cleanup, --export-cleaned)
   - Proper ROC curve & ROC AUC calculation (only over classes present in y_true with both positives and negatives,
     and using boundary points (0.0, 0.0) and (1.0, 1.0) so curves render smoothly and accurately)
   - Proper Precision-Recall curve & AP calculation over classes present in y_true
@@ -11,7 +12,7 @@ Runs Ensemble Model A (ML) and Ensemble Model B (DL) with full control over:
 from __future__ import annotations
 
 import argparse
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,15 +36,17 @@ from ensemble_ml_model import (
     run_behavioral_and_telemetry_analysis,
 )
 
-# ==============================================================================
+
 # USER CONFIGURATION CONTROLS
-# ==============================================================================
 SELECTED_DATASET: str = "both"            # "public" | "private" | "both"
-TEST_SIZE: float = 0.25                   # Fraction held out for testing (e.g., 0.25 => 75% train / 25% test)
+TEST_SIZE: float = 0.25                   # For testing Size
 TRAIN_SIZE: Optional[float] = None        # Optional explicit train_size (overrides TEST_SIZE if set)
 RANDOM_STATE: int = 42
 TARGET_COLUMN: str = "raw_activity_type"  # "raw_activity_type" or "true_motion_class"
-DEDUPLICATE_PRIVATE: bool = False         # False => keep all rows from every file; True => drop exact duplicate rows
+DEDUPLICATE_PRIVATE: bool = False         # False => keep all rows; True => drop exact duplicates
+CLEAN_ANOMALIES: bool = False             # True => drop flagged anomalies/errors before training/testing
+COMPARE_CLEANUP: bool = False             # True => run both Raw and Cleaned side by side
+EXPORT_CLEANED: bool = False              # True => save CSV outputs to disk
 RETAIN_RARE_CLASSES: bool = True          # True => keep 1-sample classes (e.g. Hike, Tennis, Workout) in train set
 CUSTOM_PUBLIC_FOLDER: Optional[str] = None
 CUSTOM_PRIVATE_FOLDER: Optional[str] = None
@@ -69,6 +72,7 @@ def split_dataset_controlled(
 
     y = work_df[target_col].astype(str)
     vc = y.value_counts()
+    # Separate classes with >= 2 samples (eligible for stratified split) from singletons
     multi_classes = vc[vc >= 2].index
     rare_classes = vc[vc < 2].index
 
@@ -82,6 +86,7 @@ def split_dataset_controlled(
     }
     can_stratify = len(multi_y) > 0 and multi_y.value_counts().min() >= 2 and len(multi_y.value_counts()) >= 2
 
+    # Attempt stratified split first; fall back to unstratified split on very small splits
     try:
         X_tr, X_te, y_tr, y_te = train_test_split(
             multi_df,
@@ -97,6 +102,7 @@ def split_dataset_controlled(
             **split_kwargs,
         )
 
+    # Retain 1-sample classes in the training set so models can still learn them
     if retain_rare_classes and len(rare_classes) > 0:
         rare_df = work_df[y.isin(rare_classes)].copy()
         rare_y = y[y.isin(rare_classes)]
@@ -113,6 +119,7 @@ def _has_both_classes(y_true_col: np.ndarray) -> bool:
 
 
 def evaluate_predictions(y_true: np.ndarray, proba: np.ndarray, classes: np.ndarray, label: str) -> Dict:
+    """Compute confusion matrix, macro/weighted F1, ROC AUC, and Precision-Recall AP metrics."""
     y_pred = classes[np.argmax(proba, axis=1)]
     cm = confusion_matrix(y_true, y_pred, labels=classes)
     f1_macro = f1_score(y_true, y_pred, labels=classes, average="macro", zero_division=0)
@@ -122,6 +129,7 @@ def evaluate_predictions(y_true: np.ndarray, proba: np.ndarray, classes: np.ndar
     if y_bin.shape[1] == 1:
         y_bin = np.hstack([1 - y_bin, y_bin])
 
+    # Only include classes present with both positives and negatives in the test set
     valid_cols = [i for i in range(len(classes)) if _has_both_classes(y_bin[:, i])]
     roc_auc_ovr = (
         float(np.mean([roc_auc_score(y_bin[:, i], proba[:, i]) for i in valid_cols]))
@@ -160,9 +168,10 @@ def evaluate_predictions(y_true: np.ndarray, proba: np.ndarray, classes: np.ndar
 
 
 def save_plots(ml_res: Dict, dl_res: Dict, analyzed_df: pd.DataFrame, prefix: str) -> None:
+    """Generate and save confusion matrices, ROC/PR curves, and telemetry drift charts."""
     sns.set_theme(style="whitegrid")
 
-    # 1. Confusion Matrices
+    # 1. Side-by-side Confusion Matrices for Ensemble A (ML) and Ensemble B (DL)
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
     for ax, res in [(axes[0], ml_res), (axes[1], dl_res)]:
         sns.heatmap(
@@ -181,7 +190,7 @@ def save_plots(ml_res: Dict, dl_res: Dict, analyzed_df: pd.DataFrame, prefix: st
     plt.savefig(f"{prefix}_confusion_matrix.png", dpi=160)
     plt.close()
 
-    # 2. ROC AUC Curves & Precision-Recall Curves (only classes present with positives & negatives in y_test)
+    # 2. ROC AUC Curves & Precision-Recall Curves for valid test classes
     fig, axes = plt.subplots(1, 2, figsize=(12.5, 5.0))
     for res, ls in [(ml_res, "-"), (dl_res, "--")]:
         model_short = res["label"].split(" ")[0]
@@ -191,6 +200,7 @@ def save_plots(ml_res: Dict, dl_res: Dict, analyzed_df: pd.DataFrame, prefix: st
             p_c = np.clip(res["proba"][:, idx], 0.0, 1.0)
 
             fpr, tpr, _ = roc_curve(y_c, p_c)
+            # Anchor curve cleanly at (0.0, 0.0) and (1.0, 1.0)
             if fpr[0] > 0.0 or tpr[0] > 0.0:
                 fpr = np.concatenate([[0.0], fpr])
                 tpr = np.concatenate([[0.0], tpr])
@@ -200,9 +210,10 @@ def save_plots(ml_res: Dict, dl_res: Dict, analyzed_df: pd.DataFrame, prefix: st
             auc_val = auc(fpr, tpr)
             axes[0].plot(fpr, tpr, linestyle=ls, marker="o", markersize=3, label=f"{model_short} [{cls_name}] (AUC={auc_val:.2f})")
 
-            prec, rec, _ = precision_recall_curve(y_c, p_c)
-            ap_val = average_precision_score(y_c, p_c)
-            axes[1].plot(rec, prec, linestyle=ls, marker="o", markersize=3, label=f"{model_short} [{cls_name}] (AP={ap_val:.2f})")
+            if len(np.unique(y_c)) > 1:
+                prec, rec, _ = precision_recall_curve(y_c, p_c)
+                ap_val = average_precision_score(y_c, p_c)
+                axes[1].plot(rec, prec, linestyle=ls, marker="o", markersize=3, label=f"{model_short} [{cls_name}] (AP={ap_val:.2f})")
 
     axes[0].plot([0, 1], [0, 1], "k:", alpha=0.6, label="Random Chance (0.50)")
     axes[0].set_xlim([-0.02, 1.02])
@@ -222,7 +233,7 @@ def save_plots(ml_res: Dict, dl_res: Dict, analyzed_df: pd.DataFrame, prefix: st
     plt.savefig(f"{prefix}_roc_pr_curves.png", dpi=160)
     plt.close()
 
-    # 3. Telemetry Drift & Motion Speeds
+    # 3. Speed distribution by inferred motion class & chronological efficiency drift
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
     sns.boxplot(data=analyzed_df, x="true_motion_class", y="speed_kmh", ax=axes[0])
     axes[0].set_title(f"Speed by Motion Class ({prefix})")
@@ -247,7 +258,11 @@ def run_for_dataset(
     random_state: int = RANDOM_STATE,
     target_col: str = TARGET_COLUMN,
     deduplicate: bool = DEDUPLICATE_PRIVATE,
-) -> pd.DataFrame:
+    clean_anomalies: bool = CLEAN_ANOMALIES,
+    export_cleaned: bool = EXPORT_CLEANED,
+    run_tag: str = "",
+) -> Dict:
+    """Execute dataset loading, anomaly/cleanup options, ensemble training, evaluation, and plotting."""
     ml_ensemble = MLActivityEnsemble(random_state=random_state, n_estimators=150)
     dl_ensemble = DLActivityEnsemble(epochs=60, batch_size=16, lr=1e-3, random_state=random_state)
 
@@ -258,15 +273,46 @@ def run_for_dataset(
         deduplicate=deduplicate if dataset_choice.lower() == "private" else False,
     )
 
+    analyzed_full = run_behavioral_and_telemetry_analysis(df, n_clusters=4)
+    anomalies_count = int(analyzed_full["is_anomaly_or_error"].sum())
+
+    # Filter out flagged anomalies/errors when --clean-anomalies is enabled
+    if clean_anomalies:
+        model_df = analyzed_full[~analyzed_full["is_anomaly_or_error"]].copy().reset_index(drop=True)
+        mode_label = "CLEANED"
+    else:
+        model_df = analyzed_full.copy()
+        mode_label = "RAW"
+
+    tag_suffix = f"_{run_tag}" if run_tag else ("_cleaned" if clean_anomalies or deduplicate else "")
+    prefix = f"{dataset_choice.lower()}{tag_suffix}"
+
     print(f"\n==========================================================")
-    print(f"DATASET: {meta['dataset_choice'].upper()} | Folder: '{meta['folder']}'")
+    print(f"DATASET: {meta['dataset_choice'].upper()} [{mode_label}] | Folder: '{meta['folder']}'")
     print(f"Per-File Row Breakdown: {meta['per_file_rows']}")
-    print(f"Total Rows Flowing Through: {meta['final_rows']} (raw={meta['raw_rows']}, duplicates_flagged={meta['duplicates_flagged']}, deduplicated={meta['deduplicated']})")
+    print(
+        f"Rows: raw={meta['raw_rows']}, duplicates_flagged={meta['duplicates_flagged']}, "
+        f"deduplicated={meta['deduplicated']}, anomalies_flagged={anomalies_count}, "
+        f"clean_anomalies={clean_anomalies}, rows_used={len(model_df)}"
+    )
     print(f"Split Config -> test_size={test_size}, train_size={train_size}, random_state={random_state}, target={target_col}")
     print(f"==========================================================")
 
+    # Optionally export full analyzed telemetry and anomaly-cleaned telemetry to CSV files
+    if export_cleaned:
+        raw_csv = f"{dataset_choice.lower()}_analyzed_full.csv"
+        analyzed_full.to_csv(raw_csv, index=False)
+        cleaned_only = analyzed_full[~analyzed_full["is_anomaly_or_error"]].copy()
+        clean_csv = f"{dataset_choice.lower()}_cleaned.csv"
+        cleaned_only.to_csv(clean_csv, index=False)
+        print(f"Exported CSVs: '{raw_csv}' ({len(analyzed_full)} rows) & '{clean_csv}' ({len(cleaned_only)} rows)")
+
+    if model_df[target_col].astype(str).nunique() < 2 or len(model_df) < 4:
+        print(f"[SKIP] Not enough classes/rows in {dataset_choice} [{mode_label}] after filtering to train classifiers.")
+        return {"dataset": dataset_choice, "mode": mode_label, "rows_used": len(model_df), "ml": None, "dl": None, "analyzed": model_df}
+
     X_tr, X_te, y_tr, y_te = split_dataset_controlled(
-        df,
+        model_df,
         target_col=target_col,
         test_size=test_size,
         train_size=train_size,
@@ -274,25 +320,61 @@ def run_for_dataset(
     )
     print(f"Train samples: {len(X_tr)} | Test samples: {len(X_te)} | Combined Split Total: {len(X_tr) + len(X_te)}")
 
+    # Train and evaluate Ensemble A (Machine Learning)
     ml_ensemble.fit(X_tr, y_tr)
     ml_proba = ml_ensemble.predict_proba(X_te)
-    ml_metrics = evaluate_predictions(y_te.to_numpy(), ml_proba, ml_ensemble.classes_, f"Ensemble_A_ML [{dataset_choice}]")
+    ml_metrics = evaluate_predictions(y_te.to_numpy(), ml_proba, ml_ensemble.classes_, f"Ensemble_A_ML [{prefix}]")
 
+    # Train and evaluate Ensemble B (Deep Learning)
     dl_ensemble.fit(X_tr, y_tr)
     dl_proba = dl_ensemble.predict_proba(X_te)
-    dl_metrics = evaluate_predictions(y_te.to_numpy(), dl_proba, dl_ensemble.classes_, f"Ensemble_B_DL [{dataset_choice}]")
+    dl_metrics = evaluate_predictions(y_te.to_numpy(), dl_proba, dl_ensemble.classes_, f"Ensemble_B_DL [{prefix}]")
 
-    analyzed = run_behavioral_and_telemetry_analysis(df, n_clusters=4)
-    print("\nMotion / Car-Suspected Breakdown:", analyzed["true_motion_class"].value_counts().to_dict())
-    print("Anomalies / Errors Flagged:", int(analyzed["is_anomaly_or_error"].sum()))
-    print("Effort Zones:", analyzed["effort_zone_label"].value_counts().to_dict())
-    print(f"Fatigue / Efficiency Drift (2nd vs 1st half): {analyzed['fatigue_drift_pct'].iloc[0]:+.2f}%")
+    print("\nMotion / Car-Suspected Breakdown:", model_df["true_motion_class"].value_counts().to_dict())
+    print("Anomalies / Errors Flagged (in full dataset):", anomalies_count)
+    print("Effort Zones:", model_df["effort_zone_label"].value_counts().to_dict())
+    print(f"Fatigue / Efficiency Drift (2nd vs 1st half): {model_df['fatigue_drift_pct'].iloc[0]:+.2f}%")
 
-    save_plots(ml_metrics, dl_metrics, analyzed, prefix=f"{dataset_choice.lower()}")
-    return analyzed
+    save_plots(ml_metrics, dl_metrics, model_df, prefix=prefix)
+    return {
+        "dataset": dataset_choice,
+        "mode": mode_label,
+        "rows_used": len(model_df),
+        "ml": ml_metrics,
+        "dl": dl_metrics,
+        "analyzed": model_df,
+    }
+
+
+def print_cleanup_comparison(results: List[Dict]) -> None:
+    """Print a side-by-side summary table comparing Raw vs. Cleaned evaluation metrics."""
+    rows = []
+    for r in results:
+        for key, model_name in [("ml", "Ensemble_A_ML"), ("dl", "Ensemble_B_DL")]:
+            m = r.get(key)
+            if m is None:
+                continue
+            rows.append(
+                {
+                    "Dataset": r["dataset"].upper(),
+                    "Mode": r["mode"],
+                    "Rows": r["rows_used"],
+                    "Model": model_name,
+                    "Macro_F1": round(m["f1_macro"], 4),
+                    "Weighted_F1": round(m["f1_weighted"], 4),
+                    "ROC_AUC": round(m["roc_auc_macro"], 4) if m["roc_auc_macro"] is not None else None,
+                    "PR_AP": round(m["pr_ap_macro"], 4) if m["pr_ap_macro"] is not None else None,
+                }
+            )
+    if rows:
+        print("\n==========================================================")
+        print("RAW VS. CLEANED SIDE-BY-SIDE COMPARISON")
+        print("==========================================================")
+        print(pd.DataFrame(rows).to_string(index=False))
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for dataset selection, split ratio, cleanup options, and exports."""
     parser = argparse.ArgumentParser(description="Run ML and DL ensembles on public or private Strava dataset.")
     parser.add_argument("--dataset", choices=["public", "private", "both"], default=SELECTED_DATASET)
     parser.add_argument("--test-size", type=float, default=TEST_SIZE)
@@ -300,21 +382,56 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--random-state", type=int, default=RANDOM_STATE)
     parser.add_argument("--target", choices=["raw_activity_type", "true_motion_class"], default=TARGET_COLUMN)
     parser.add_argument("--deduplicate", action="store_true", default=DEDUPLICATE_PRIVATE, help="Remove exact duplicate rows in private dataset")
+    parser.add_argument("--clean-anomalies", action="store_true", default=CLEAN_ANOMALIES, help="Filter out flagged anomalies/errors before training/testing")
+    parser.add_argument("--compare-cleanup", action="store_true", default=COMPARE_CLEANUP, help="Run Raw vs. Cleaned (deduplicated + anomaly-filtered) side by side")
+    parser.add_argument("--export-cleaned", action="store_true", default=EXPORT_CLEANED, help="Export full analyzed and cleaned CSV files to disk")
     return parser.parse_args()
 
 
 def main() -> None:
+    """Entry point supporting both single-mode runs and side-by-side Raw vs. Cleaned comparisons."""
     args = parse_args()
     targets = ["public", "private"] if args.dataset == "both" else [args.dataset]
-    for ds in targets:
-        run_for_dataset(
-            dataset_choice=ds,
-            test_size=args.test_size,
-            train_size=args.train_size,
-            random_state=args.random_state,
-            target_col=args.target,
-            deduplicate=args.deduplicate,
-        )
+
+    if args.compare_cleanup:
+        all_results: List[Dict] = []
+        for ds in targets:
+            res_raw = run_for_dataset(
+                dataset_choice=ds,
+                test_size=args.test_size,
+                train_size=args.train_size,
+                random_state=args.random_state,
+                target_col=args.target,
+                deduplicate=False,
+                clean_anomalies=False,
+                export_cleaned=args.export_cleaned,
+                run_tag="raw",
+            )
+            res_clean = run_for_dataset(
+                dataset_choice=ds,
+                test_size=args.test_size,
+                train_size=args.train_size,
+                random_state=args.random_state,
+                target_col=args.target,
+                deduplicate=True,
+                clean_anomalies=True,
+                export_cleaned=False,
+                run_tag="cleaned",
+            )
+            all_results.extend([res_raw, res_clean])
+        print_cleanup_comparison(all_results)
+    else:
+        for ds in targets:
+            run_for_dataset(
+                dataset_choice=ds,
+                test_size=args.test_size,
+                train_size=args.train_size,
+                random_state=args.random_state,
+                target_col=args.target,
+                deduplicate=args.deduplicate,
+                clean_anomalies=args.clean_anomalies,
+                export_cleaned=args.export_cleaned,
+            )
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
-# 1. Standard run (raw data, 75/25 split)
-python evaluate_ensembles.py --dataset both --test-size 0.25
+# Audit both Public and Private datasets and check ML/DL ensemble outputs[cite: 16]
+python audit_models_and_datasets.py --dataset both --test-size 0.5[cite: 16]
 
-# 2. Deduplicated + anomaly-cleaned run
-python evaluate_ensembles.py --dataset both --test-size 0.25 --deduplicate 
+# Audit only the Private dataset and run the optional Fernet + SHA-256 check[cite: 16]
+python audit_models_and_datasets.py --dataset both --test-size 0.55 --check-fernet[cite: 16]
 
-# 3. Side-by-side Raw vs. Cleaned comparison + CSV export (recommended for your presentation)
-python evaluate_ensembles.py --dataset both --test-size 0.25 --compare-cleanup --export-cleaned
+# Run both datasets with side-by-side Raw vs. Cleaned comparison and CSV export[cite: 14]
+python evaluate_ensembles.py --dataset both --test-size 0.55 --compare-cleanup --export-cleaned[cite: 14]
 
-# 4. Classify true physical motion modes (including car/motorized detection)
-python evaluate_ensembles.py --dataset private --test-size 0.30 --target true_motion_class
+# Run with deduplication and anomaly filtering enabled[cite: 14]
+python evaluate_ensembles.py --dataset both --test-size 0.55 --deduplicate --clean-anomalies[cite: 14]
+
+
